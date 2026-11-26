@@ -424,8 +424,8 @@ def lines(items):
         out.append("-"*60)
     return "\n".join(out)
 
-def notify(kind,day):
-    """Send unreported messages; daily digest also serves as an empty-day heartbeat."""
+def notify(kind,day,*,daily_end=None):
+    """Send an alert or a daily digest, including an empty-day heartbeat."""
     with lock:
         ident=kind+":"+day
         with db() as c:
@@ -433,10 +433,10 @@ def notify(kind,day):
             if previous and previous["status"] in ("sent","sending"):
                 return "already processed"
             if kind=="daily":
-                # Full prior calendar day, plus today's messages up to 08:00
-                # Europe/Rome, regardless of whether intermediate alerts sent them.
+                # Include yesterday and today's mail up to the reporting cutoff,
+                # even when an intermediate alert has already reported it.
                 start=datetime.fromisoformat(day).replace(tzinfo=TZ)
-                end=(start+timedelta(days=1)).replace(hour=8,minute=0,second=0,microsecond=0)
+                end=daily_end if daily_end is not None else local_now()
                 items=c.execute("""SELECT m.*,a.address FROM messages m JOIN accounts a
                   ON a.id=m.account_id
                   WHERE m.blocked=0 AND a.enabled=1 AND m.received>=? AND m.received<=?
@@ -449,12 +449,13 @@ def notify(kind,day):
         if not items and kind!="daily":
             logging.info("MailWatch: no new mail, no %s email sent",kind)
             return "no new mail"
-        title=("Daily digest: yesterday and today until 08:00" if kind=="daily" else "New mail alert")
+        title=("Daily digest: yesterday and today until "+end.strftime("%H:%M")
+               if kind=="daily" else "New mail alert")
         title_date=(day+" · " if kind=="daily" else "")
         mailboxes=[a["address"] for a in all_accounts() if a["enabled"]]
         note=("No emails received in the reporting window. MailWatch daily heartbeat."
               if kind=="daily" and not items else
-              "Reporting window: "+day+" 00:00 to "+(datetime.fromisoformat(day)+timedelta(days=1)).strftime("%Y-%m-%d")+" 08:00 Europe/Rome."
+              "Reporting window: "+day+" 00:00 to "+end.strftime("%Y-%m-%d %H:%M")+" Europe/Rome."
               if kind=="daily" else "")
         summary=report_text(title,items,mailboxes,note=note)
         formatted=report_html(title,items,mailboxes,note=note)
@@ -501,7 +502,8 @@ def run_due():
             c.execute("UPDATE jobs SET status=?,details=? WHERE k=?",
                       (scan_status,details[:750],key))
         if hm==daily and mode in ("both","daily"):
-            notify("daily",(now.date()-timedelta(days=1)).isoformat())
+            notify("daily",(now.date()-timedelta(days=1)).isoformat(),
+                   daily_end=now.replace(second=0,microsecond=0))
         if hm in alerts and mode in ("both","alerts"):
             notify("alert",now.strftime("%Y-%m-%d:%H:%M"))
 def loop():
@@ -598,7 +600,7 @@ input,select{transition:border-color .15s,box-shadow .15s}
 <section id="schedule"><div class="section-head"><div><h2>Notification schedule</h2><p class="muted">Choose when reports are delivered and which reports to send.</p></div><span class="pill">Automatic</span></div>
 <form method="post" action="/schedule"><input type="hidden" name="csrf" value="{{csrf}}">
 <div class="grid">
-<div><label for="daily-time">Daily digest time</label><input id="daily-time" name="daily_time" type="time" value="{{options.daily_time}}" required><p class="help">Sends pending messages, or a zero-email heartbeat if there are none. No mail means no digest.</p></div>
+<div><label for="daily-time">Daily digest time</label><input id="daily-time" name="daily_time" type="time" value="{{options.daily_time}}" required><p class="help">Reports yesterday's mail and today's mail up to the scheduled time. Sends a heartbeat if the report is empty.</p></div>
 <div><label for="send-mode">Delivery mode</label><select id="send-mode" name="delivery_mode">
 <option value="both" {% if options.delivery_mode=='both' %}selected{% endif %}>Daily digest + new-mail alerts</option>
 <option value="daily" {% if options.delivery_mode=='daily' %}selected{% endif %}>Daily digest only</option>
@@ -1066,7 +1068,9 @@ def action():
         try:
             if action=="scan":scan()
             elif action=="daily":
-                scan();notify("daily",(local_now().date()-timedelta(days=1)).isoformat())
+                scan()
+                now=local_now()
+                notify("daily",(now.date()-timedelta(days=1)).isoformat(),daily_end=now)
             elif action=="last60":
                 scan();sixty_day_digest()
             else:
